@@ -10,13 +10,13 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const plugin = require('../src/index.js')
 
-function makeHarness({ rejection, config = '{}'} = {}) {
+function makeHarness({ rejection, connection = { requestRejection: () => rejection }, config = {} } = {}) {
   const routes = []
   const disposables = []
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     settings: { register: (ns, schema, opts) => ({ get: () => ({ ...((opts && opts.base) || {}) }), update: async () => {}, watch: () => {} }) },
-    connection: { requestRejection: () => rejection },
+    connection,
     effect: (factory) => { const d = factory(); if (typeof d === 'function') disposables.push(d); return d },
     on: () => () => {},
     get: () => undefined,
@@ -49,9 +49,32 @@ test('every route sits behind the connection trust fence', () => {
   }
 })
 
-test('fenced route serves requests once the fence allows', () => {
+test('fenced route serves requests once the legacy fence allows', async () => {
   const routes = makeHarness({ rejection: undefined })
   const res = fakeRes()
-  routes[0].handler(fakeReq('/dsh-sync/api/status'), res)
-  assert.notEqual(res.statusCode, 401, 'allowed request must not be refused by the fence')
+  await routes[0].handler(fakeReq('/dsh-sync/api/status'), res)
+  assert.equal(res.statusCode, 200)
+})
+
+test('modern host serves status to the admitted owner Peer', async () => {
+  const [route] = makeHarness({ connection: {} })
+  const res = fakeRes()
+  await route.handler(fakeReq('/dsh-sync/api/status'), res, { principal: { kind: 'owner' } })
+  assert.equal(route.auth, 'required')
+  assert.equal(res.statusCode, 200)
+  assert.equal(typeof JSON.parse(res.body).gitAvailable, 'boolean')
+})
+
+test('modern route refuses calls without a Peer', async () => {
+  const [route] = makeHarness({ connection: {} })
+  const res = fakeRes()
+  await route.handler(fakeReq('/dsh-sync/api/status'), res)
+  assert.equal(res.statusCode, 401)
+})
+
+test('modern route refuses a non-owner Peer', async () => {
+  const [route] = makeHarness({ connection: {} })
+  const res = fakeRes()
+  await route.handler(fakeReq('/dsh-sync/api/status'), res, { principal: { kind: 'guest' } })
+  assert.equal(res.statusCode, 403)
 })
