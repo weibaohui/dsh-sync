@@ -2626,10 +2626,17 @@ module.exports = {
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/dsh-sync/api',
-      handler: async (req, res) => {
-        // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-        // 加浏览器认证，防止本机任意网页跨站调用。
-        const rejection = ctx.connection.requestRejection(req)
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        // 旧宿主由插件检查 Host/Origin 和浏览器认证；新宿主在调用 handler 前完成准入。
+        let rejection
+        if (typeof ctx.connection.requestRejection === 'function') {
+          rejection = ctx.connection.requestRejection(req)
+        } else if (!peer) {
+          rejection = 401
+        } else if (peer.principal?.kind !== 'owner') {
+          rejection = 403
+        }
         if (rejection !== undefined) {
           res.writeHead(rejection)
           res.end()
