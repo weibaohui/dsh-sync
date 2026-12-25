@@ -146,7 +146,7 @@ test('auth 契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 4
       { peer: {}, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'guest' } }, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
-      { peer: { principal: { kind: 'guest' }, signal: AbortSignal.abort() }, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'guest' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
       { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
     ]
     for (const item of cases) {
@@ -174,7 +174,7 @@ test('auth 契约：新宿主下 connection getter 抛错也不影响 owner peer
 })
 
 test('auth 契约：旧宿主 requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
-  for (const status of [401, 403, 503]) {
+  for (const status of [401, 403, 404, 500, 503]) {
     const env = makeHarness({ rejection: status })
     try {
       const res = await callRoute(env.route)
@@ -184,15 +184,13 @@ test('auth 契约：旧宿主 requestRejection 状态码保留且拒绝返回非
       env.dispose()
     }
   }
-  for (const rejection of [undefined, null]) {
-    const allowed = makeHarness({ rejection })
-    try {
-      const ok = await callRoute(allowed.route)
-      assert.equal(ok.status, 200)
-      assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
-    } finally {
-      allowed.dispose()
-    }
+  const allowed = makeHarness({ rejection: undefined })
+  try {
+    const ok = await callRoute(allowed.route)
+    assert.equal(ok.status, 200)
+    assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
+  } finally {
+    allowed.dispose()
   }
 })
 
@@ -231,7 +229,7 @@ test('auth 契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail
 })
 
 test('auth 契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
-  for (const status of [200, 302, 399, 600, 999, '401', NaN, true, false, 0]) {
+  for (const status of [200, 302, 399, 600, 999, '401', NaN, null, true, false, 0]) {
     const env = makeHarness({ rejection: status })
     try {
       const res = await callRoute(env.route)

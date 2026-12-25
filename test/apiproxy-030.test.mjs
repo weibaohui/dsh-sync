@@ -15,9 +15,11 @@ const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortContro
 test('0.3 进程内 /api：localApiCaller 用 browserPeer 直连共享 fetch handler，协议为 client-request', async () => {
   const seen = []
   const peer = ownerPeer()
+  let handlerCreates = 0
   const connection = {
     browserPeer: peer,
     createSharedFetchHandler: (channel) => {
+      handlerCreates += 1
       assert.equal(channel, '/api')
       return {
         fetch: async (request, gotPeer) => {
@@ -39,12 +41,17 @@ test('0.3 进程内 /api：localApiCaller 用 browserPeer 直连共享 fetch han
   assert.equal(seen[0].body.method, 'session/create')
   assert.deepEqual(seen[0].body.payload, { args: { request: { cwd: '/tmp' } } })
   assert.deepEqual(out.res, { ok: true, value: { sessionId: 's-local-1' } })
+  assert.equal(handlerCreates, 1, '同一 connection 的共享 handler 应复用')
+  // 再次绑定同一 connection 不应重建 handler
+  assert.equal(typeof I.localApiCaller(connection), 'function')
+  assert.equal(handlerCreates, 1)
 
   // 旧宿主/缺接口时返回 null（回退 HTTP cookie 路径）
   assert.equal(I.localApiCaller(null), null)
   assert.equal(I.localApiCaller({}), null)
   assert.equal(I.localApiCaller({ createSharedFetchHandler: () => ({ fetch: async () => Response.json({}) }) }), null)
   assert.equal(I.localApiCaller({ browserPeer: peer, createSharedFetchHandler: () => ({}) }), null)
+  assert.equal(I.localApiCaller({ browserPeer: peer, createSharedFetchHandler: () => { throw new Error('handler init failed') } }), null)
   assert.equal(I.localApiCaller({ get browserPeer() { throw new Error('peer getter exploded') }, createSharedFetchHandler: () => ({ fetch: async () => Response.json({}) }) }), null)
 })
 
@@ -109,6 +116,23 @@ test('0.3 进程内 /api：apiproxy 解析失败结果、403 与 404', async () 
     await assert.rejects(() => I.apiproxy('session/create', {}), /HTTP 500/)
     mode = '404'
     await assert.rejects(() => I.apiproxy('session/create', {}), /endpoint not found/)
+  } finally {
+    I.__setConnection(null)
+    I.__resetApiproxyCache()
+  }
+})
+
+test('0.3 进程内 /api：共享 handler 抛错时 fail-closed 并保留原始错误信息', async () => {
+  const connection = {
+    browserPeer: ownerPeer(),
+    createSharedFetchHandler: () => ({
+      fetch: async () => { throw new Error('gateway exploded') },
+    }),
+  }
+  I.__resetApiproxyCache()
+  I.__setConnection(connection)
+  try {
+    await assert.rejects(() => I.apiproxy('session/create', {}), /apiproxy session\/create 失败: gateway exploded/)
   } finally {
     I.__setConnection(null)
     I.__resetApiproxyCache()

@@ -2080,7 +2080,7 @@ function localApiCaller(connection) {
 function apiproxyNoChannelMessage() {
   const connection = connectionSvcRef
   if (connection && typeof connection.createSharedFetchHandler === 'function') {
-    return '进程内 /api 通道不可用（缺少 browserPeer）且无 BrowserAuth cookie'
+    return '进程内 /api 通道不可用（缺少 browserPeer 或共享 fetch handler 不可用）且无 BrowserAuth cookie'
   }
   if (connection && typeof connection.authenticatedUrl === 'function') {
     return '无法铸造 BrowserAuth cookie'
@@ -2288,12 +2288,12 @@ function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
       if (peer === null || typeof peer !== 'object') {
         return { status: 403, error: 'forbidden: authenticated peer required' }
       }
+      if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
+        return { status: 401, error: 'unauthorized: peer is no longer active' }
+      }
       const principal = peer.principal
       if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
         return { status: 403, error: 'forbidden: owner access required' }
-      }
-      if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
-        return { status: 401, error: 'unauthorized: peer is no longer active' }
       }
       return undefined
     } catch {
@@ -2312,7 +2312,7 @@ function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
     // 宿主的 Cordis service 方法依赖 this（requestRejection 内部会调用 this.admit）。
     if (typeof connection.requestRejection === 'function') {
       const rejection = connection.requestRejection(req)
-      if (rejection === undefined || rejection === null) return undefined
+      if (rejection === undefined) return undefined
       const status = normalizeAuthStatus(rejection)
       return { status, error: authErrorMessage(status) }
     }
