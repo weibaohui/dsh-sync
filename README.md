@@ -51,7 +51,7 @@ dsh plugin --profile web add @weibaohui/dsh-sync -w
 
 ```bash
 npm run check          # 语法检查（src + client）
-npm test               # 离线测试 82 项
+npm test               # 离线测试 104 项
 npm run build:client   # 改了 client/index.js 必须先重建，否则打进去的是旧界面
 npm pack               # → weibaohui-dsh-sync-<version>.tgz
 tar -tzf weibaohui-dsh-sync-0.4.8.tgz   # 应只含 src/、client/、cordis.patch.yml、package.json、README.md
@@ -306,6 +306,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.5.0 | 0.3.0-rc.4 | 适配 DSH 0.3 宿主鉴权契约与 apiproxy（issue #20）：路由改用统一鉴权 helper（`auth: 'required'` + owner peer 校验，旧宿主回退 `connection.requestRejection`，仅 `undefined` 放行、`null`/非法值 fail-closed 403，拒绝统一非空 JSON + `no-store`）；新增进程内 apiproxy 通道（`connection.browserPeer` + `connection.createSharedFetchHandler('/api')` 直连共享 `/api` RPC），旧宿主保留 `authenticatedUrl` cookie 回退，无可用通道时 fail-closed 并返回清晰错误；离线测试 104 项（新增统一鉴权契约与 apiproxy 0.3 回归） |
 | 0.4.12 | 0.1.7-rc.2 | 修复 issue #18：Gitee 远端 PR 从不创建（`parseRepoUrl` 只认 gitcode.com → 永远走 `prSkipped`，孤儿分支堆积）。provider 抽象层：`PROVIDER_API_BASE`/`providerSupportsPr`/`providerRequest`（Gitee 走 `access_token` query——`PRIVATE-TOKEN` 头实测 401；GitCode 逐字保留），`parseRepoUrl` 多平台化（返回 `{provider, owner, repo}`；保留路径子串回退，GitHub/GitLab/自建仍 null 与旧行为一致）；PR 创建/合并、`conflict/run`（AI 冲突处理）、`prune-branches` 对 Gitee 全量可用；PR 创建/合并失败不再 `throw`（孤儿分支堆积根因），返回结构化结果（`prFailed`/`mergeRejected` + `branch`/`prNumber`）并带上响应体里的业务原因（Gitee 405「此 Pull Request 未通过设置的审查」）；`finalizeConflictBranch` 无 PR 面时不再谎报 `merged:true`；`createPullRequest` 支持 `prune_source_branch` 透传；前端 tokenLabel/提示文案去 GitCode 硬编码、地址占位符跟随托管方；离线测试 94 项（新增 gitee 适配 7 项） |
 | 0.4.10 | 0.2.1-rc.2 | 修复 issue #15：webdavDir（basePath）不存在时首次备份 409——坚果云在父集合缺失时 MKCOL 返回 409 Conflict（RFC 4918），basePath 自身从未被创建；新增 `ensureBase()` 在 `mkdirs()` 入口先相对 DAV 根逐段创建 basePath（405/301 容忍、成功后缓存，basePath 为空零请求），`request()` 增加 `abs` 覆盖；probe 404 附带 `baseMissing` 标记，客户端测试连接行提示「远端子目录尚不存在，将在首次备份时自动创建」；伪服务器 `strictParents` 模式复刻坚果云行为，离线测试 86 项 |
 | 0.4.9 | 0.1.7-rc.2 | 修复 issue #14（两题均由用户 SDWSXXR 报告并附 patch）：(1) 设置页首帧整块崩溃——`status === null` 早退渲染加载态；(2) 子路径反代部署全 404——客户端 API 基址改由 `document.baseURI` 推导；离线测试 84 项 |
