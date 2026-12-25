@@ -2042,6 +2042,51 @@ function apiproxyUnreachable(e) {
 let connectionSvcRef = null
 let authedUrlCache = null
 let cookieCache = null
+const localApiHandlers = new WeakMap()
+
+/**
+ * 0.3.x 进程内 /api 调用器；宿主没有新接口时返回 null（回退旧 HTTP 路径）。
+ * 每次请求复用同一 connection 的共享 fetch handler；peer 固定为宿主提供的
+ * 受信 owner browserPeer（不是网络认证，仅用于进程内调用）。
+ */
+function localApiCaller(connection) {
+  if (!connection || typeof connection.createSharedFetchHandler !== 'function') return null
+  let peer
+  try { peer = connection.browserPeer } catch { return null }
+  if (!peer || typeof peer !== 'object') return null
+  let handler = localApiHandlers.get(connection)
+  if (!handler) {
+    try { handler = connection.createSharedFetchHandler('/api') } catch { return null }
+    if (!handler || typeof handler.fetch !== 'function') return null
+    localApiHandlers.set(connection, handler)
+  }
+  return async (methodSlash, request) => {
+    const rpcId = 'dshsync-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    const req = new Request(`http://dsh.internal/api/${methodSlash}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method: methodSlash, payload: { args: { request } } }),
+    })
+    let r
+    try { r = await handler.fetch(req, peer) } catch (error) { return { error } }
+    if (r.status === 401 || r.status === 403) return { unauthorized: true, status: r.status }
+    if (r.status === 404) return { notFound: true }
+    if (!r.ok) return { raw: `HTTP ${r.status}` }
+    const j = await r.json().catch(() => ({}))
+    return { res: j && j.result, raw: JSON.stringify(j).slice(0, 200) }
+  }
+}
+
+function apiproxyNoChannelMessage() {
+  const connection = connectionSvcRef
+  if (connection && typeof connection.createSharedFetchHandler === 'function') {
+    return '进程内 /api 通道不可用（缺少 browserPeer）且无 BrowserAuth cookie'
+  }
+  if (connection && typeof connection.authenticatedUrl === 'function') {
+    return '无法铸造 BrowserAuth cookie'
+  }
+  return '当前宿主无 connection.createSharedFetchHandler（dsh ≥0.3 进程内通道）也无 connection.authenticatedUrl（旧宿主），无可用认证通道'
+}
 
 async function mintCookie() {
   if (!authedUrlCache && connectionSvcRef && typeof connectionSvcRef.authenticatedUrl === 'function') {
@@ -2092,9 +2137,22 @@ async function apiproxyLegacy(dotted, request) {
 }
 
 async function apiproxy(methodSlash, request) {
+  const localCall = localApiCaller(connectionSvcRef)
+  if (localCall) {
+    const out = await localCall(methodSlash, request)
+    if (out && out.error) throw new Error(`apiproxy ${methodSlash} 失败: ` + String((out.error && out.error.message) || out.error).slice(0, 200))
+    if (out && out.unauthorized) throw new Error(`apiproxy ${methodSlash}: in-process peer 被拒绝 (${out.status})`)
+    if (out && out.notFound) throw new Error(`apiproxy ${methodSlash} 失败: endpoint not found`)
+    const res = out && out.res
+    if (!res || !res.ok) throw new Error(`apiproxy ${methodSlash} 失败: ` + JSON.stringify((res && res.error) || (out && out.raw) || {}).slice(0, 200))
+    return res.value
+  }
   let out = await apiproxyCall(methodSlash, request, cookieCache)
-  if (out.unauthorized) out = await apiproxyCall(methodSlash, request, await mintCookie())
-  if (out.unauthorized) throw new Error(`apiproxy ${methodSlash}: dsh web 认证失败（无法铸造 BrowserAuth cookie；需要 dsh ≥0.1.2 的 connection.authenticatedUrl）`)
+  if (out.unauthorized) {
+    const cookie = await mintCookie()
+    if (cookie) out = await apiproxyCall(methodSlash, request, cookie)
+  }
+  if (out.unauthorized) throw new Error(`apiproxy ${methodSlash}: dsh web 认证失败（${apiproxyNoChannelMessage()}）`)
   if (out.notFound) {
     const res = await apiproxyLegacy(methodSlash.replace('/', '.'), request)
     if (!res || !res.ok) throw new Error(`apiproxy ${methodSlash} 失败: ` + JSON.stringify(res || out.raw).slice(0, 200))
@@ -2197,6 +2255,78 @@ function createAgentRunJob({ prompt, dir, jobs, logger, sessions, onFinish }) {
   return job
 }
 
+// ── DSH 0.3 宿主鉴权契约 ─────────────────────────────────────────────────
+// 0.3.x 已移除 connection.requestRejection：webServer 按路由 auth:'required'
+// 在进入 handler 前完成 Host/Origin + 凭据准入，并把准入的 Peer 作为末尾参数
+// 传入。旧宿主（<= 0.2.2）只传 (req, res)，继续用 requestRejection 兜底。
+// 进入插件 handler 后的鉴权拒绝都返回非空 JSON；访问/调用抛错一律 fail-closed
+// 403。0.3.x 宿主在进入 handler 前的准入失败由宿主直接返回（无 peer 时 503、
+// peer 已中止时 401；真实组合下无凭据通常由 connection 返回 401）。
+
+function normalizeAuthStatus(status) {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403
+}
+
+function authErrorMessage(status) {
+  if (status === 401) return 'unauthorized: connection trust check rejected the request'
+  if (status === 503) return 'authentication unavailable: connection trust check failed'
+  return 'forbidden: connection trust check rejected the request'
+}
+
+function sendAuthError(res, status, error) {
+  const safe = normalizeAuthStatus(status)
+  const message = typeof error === 'string' && error !== '' ? error : authErrorMessage(safe)
+  try {
+    res.writeHead(safe, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: message }))
+  } catch { /* 客户端早断：响应写不回去就算了 */ }
+}
+
+function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
+  if (hasPeerArg) {
+    try {
+      if (peer === null || typeof peer !== 'object') {
+        return { status: 403, error: 'forbidden: authenticated peer required' }
+      }
+      const principal = peer.principal
+      if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
+        return { status: 403, error: 'forbidden: owner access required' }
+      }
+      if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
+        return { status: 401, error: 'unauthorized: peer is no longer active' }
+      }
+      return undefined
+    } catch {
+      return { status: 403, error: 'forbidden: peer validation failed' }
+    }
+  }
+  let connection
+  try {
+    connection = ctx.connection
+  } catch {
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+  if (connection === undefined || connection === null) return undefined
+  try {
+    // 必须保留 connection 作为 receiver 直接调用（不能先解构再裸调用）：真实旧
+    // 宿主的 Cordis service 方法依赖 this（requestRejection 内部会调用 this.admit）。
+    if (typeof connection.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req)
+      if (rejection === undefined || rejection === null) return undefined
+      const status = normalizeAuthStatus(rejection)
+      return { status, error: authErrorMessage(status) }
+    }
+    // 只有 admit() 的过渡宿主本应经 webServer 传入 peer；没有 peer 就 fail-closed。
+    // 两者都没有的更早宿主没有鉴权栅栏，保持放行。
+    if (typeof connection.admit === 'function') {
+      return { status: 403, error: 'forbidden: authenticated peer required' }
+    }
+    return undefined
+  } catch {
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+}
+
 module.exports = {
   name: 'dsh-sync',
   inject: ['webServer', 'settings', 'connection'],
@@ -2205,7 +2335,8 @@ module.exports = {
     // remote backup browser（导出供测试）
     BROWSE_REF, logicalSpec, parseRemotePath, categoryForLogical, pullSafety, parseLsTree, fetchBrowseRef, browseRemote, browseRemoteTree, expandToBlobs, planRemotePull, applyRemotePullPlan,
     // apiproxy（导出供测试：mock fetch 驱动 wire 形态回归）
-    apiproxy, apiproxyCall, apiproxyLegacy, mintCookie,
+    apiproxy, apiproxyCall, apiproxyLegacy, mintCookie, localApiCaller, apiproxyNoChannelMessage,
+    resolvePermissionRejection, sendAuthError,
     // 多协议备份（导出供测试）
     gitProtocolOn, resolveBackupProtocols, backupLayoutSpec, stageBackupTree, uploadBackupToOne, runBackupUpload, promoteSnapshotToProtocol, fetchSnapshotFromProtocol,
     __setConnection(svc) { connectionSvcRef = svc }, __resetApiproxyCache() { authedUrlCache = null; cookieCache = null },
@@ -2222,6 +2353,8 @@ module.exports = {
     // 桌面宿主用随机端口（真机 43120），apiproxy 依赖的基地址必须取宿主实际监听端口；
     // 静态 inject 列表里已有 webServer，这里在注册路由/建 job 之前先对齐基地址。
     try { setApiproxyPort(ctx.webServer && ctx.webServer.port) } catch {}
+    // 宿主实例的 connection 服务同步记录，供 0.3.x 进程内 /api 直连与测试注入使用。
+    try { if (ctx.connection) connectionSvcRef = ctx.connection } catch {}
     const dh = dshHome()
     const syncDir = join(dh, 'dsh-sync')
     const repoDir = join(syncDir, 'repo')
@@ -2627,19 +2760,18 @@ module.exports = {
       kind: 'prefix',
       path: '/dsh-sync/api',
       auth: 'required',
-      handler: async (req, res, peer) => {
-        // 旧宿主由插件检查 Host/Origin 和浏览器认证；新宿主在调用 handler 前完成准入。
-        let rejection
-        if (typeof ctx.connection.requestRejection === 'function') {
-          rejection = ctx.connection.requestRejection(req)
-        } else if (!peer) {
-          rejection = 401
-        } else if (peer.principal?.kind !== 'owner') {
-          rejection = 403
-        }
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
-          res.end()
+      // 新宿主（0.3.x）由 webServer 按 auth:'required' 完成准入并传入 owner
+      // peer；旧宿主只传 (req, res)，由 resolvePermissionRejection 回退到
+      // connection.requestRejection。新宿主路径绝不触碰 connection API。
+      handler: async (req, res, ...hostArgs) => {
+        const authError = resolvePermissionRejection(
+          ctx,
+          req,
+          hostArgs.length > 0,
+          hostArgs[hostArgs.length - 1],
+        )
+        if (authError !== undefined) {
+          sendAuthError(res, authError.status, authError.error)
           return
         }
         try {
